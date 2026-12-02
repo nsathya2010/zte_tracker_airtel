@@ -78,6 +78,11 @@ def _coordinator():
     )
     coordinator.async_reboot_router = AsyncMock(return_value=True)
     coordinator.set_scan_interval = Mock()
+    coordinator.device_management = SimpleNamespace(
+        async_load=AsyncMock(), async_apply_tracking_setting=Mock()
+    )
+    coordinator.enable_register_new_devices = Mock()
+    coordinator.disable_register_new_devices = Mock()
     return coordinator
 
 
@@ -336,44 +341,27 @@ async def test_async_refresh_service_filters_by_host_and_raises_when_none(
 
 @pytest.mark.asyncio
 async def test_async_remove_tracked_entity_removes_orphan_devices(mock_hass) -> None:
-    """Removing a tracked entity should also remove its orphaned device."""
+    """The legacy service must use persistent, ownership-scoped deletion."""
     hass = _hass(mock_hass)
-    entity_registry = Mock()
-    entity_registry.entities = {
-        "device_tracker.phone": SimpleNamespace(
-            domain="device_tracker",
-            platform=DOMAIN,
-            unique_id="AA:BB:CC:DD:EE:FF",
-            device_id="device-1",
-        )
-    }
-    entity_registry.async_remove = Mock(
-        side_effect=lambda entity_id: entity_registry.entities.pop(entity_id, None)
+    coordinator = Mock(spec=zte_init.ZteDataCoordinator)
+    coordinator.device_management = SimpleNamespace(
+        devices=Mock(return_value={"aa:bb:cc:dd:ee:ff": {}}),
+        async_manage=AsyncMock(),
     )
-    device_registry = Mock()
-    device_registry.async_remove_device = Mock()
-
-    with (
-        patch(
-            "custom_components.zte_tracker.er.async_get", return_value=entity_registry
-        ),
-        patch(
-            "custom_components.zte_tracker.dr.async_get", return_value=device_registry
-        ),
-    ):
-        await zte_init.async_remove_tracked_entity(
-            _call(hass, {"mac": "aa-bb-cc-dd-ee-ff"})
-        )
-
-    entity_registry.async_remove.assert_called_once_with("device_tracker.phone")
-    device_registry.async_remove_device.assert_called_once_with("device-1")
+    hass.data = {DOMAIN: {"entry-1": coordinator}}
+    await zte_init.async_remove_tracked_entity(
+        _call(hass, {"mac": "AA-BB-CC-DD-EE-FF"})
+    )
+    coordinator.device_management.async_manage.assert_awaited_once_with(
+        "aa:bb:cc:dd:ee:ff", "delete"
+    )
 
 
 @pytest.mark.asyncio
 async def test_async_remove_tracked_entity_handles_missing_and_empty_mac(
     mock_hass,
 ) -> None:
-    """Missing MAC input should no-op and unmatched MACs should raise."""
+    """Missing and unmatched MACs must produce explicit errors."""
     hass = _hass(mock_hass)
     entity_registry = Mock()
     entity_registry.entities = {}
@@ -381,7 +369,8 @@ async def test_async_remove_tracked_entity_handles_missing_and_empty_mac(
     with patch(
         "custom_components.zte_tracker.er.async_get", return_value=entity_registry
     ):
-        await zte_init.async_remove_tracked_entity(_call(hass, {}))
+        with pytest.raises(HomeAssistantError, match="MAC address is required"):
+            await zte_init.async_remove_tracked_entity(_call(hass, {}))
         with pytest.raises(HomeAssistantError, match="No entity found"):
             await zte_init.async_remove_tracked_entity(
                 _call(hass, {"mac": "AA:BB:CC:DD:EE:FF"})
@@ -394,8 +383,15 @@ async def test_async_remove_unidentified_entities_service(mock_hass) -> None:
     hass = _hass(mock_hass)
     entity_registry = Mock()
     entity_registry.entities = {
-        "device_tracker.keep": SimpleNamespace(domain="device_tracker", unique_id="AA"),
-        "device_tracker.drop": SimpleNamespace(domain="device_tracker", unique_id=None),
+        "device_tracker.keep": SimpleNamespace(
+            domain="device_tracker", platform=DOMAIN, unique_id="AA"
+        ),
+        "device_tracker.drop": SimpleNamespace(
+            domain="device_tracker", platform=DOMAIN, unique_id=None
+        ),
+        "device_tracker.foreign": SimpleNamespace(
+            domain="device_tracker", platform="other", unique_id=None
+        ),
     }
     entity_registry.async_remove = Mock()
 

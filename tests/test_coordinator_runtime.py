@@ -107,6 +107,7 @@ def _make_coordinator(mock_hass, entry, client):
         "custom_components.zte_tracker.coordinator.zteClient", return_value=client
     ):
         coordinator = ZteDataCoordinator(hass, entry)
+    coordinator.device_management.registered_trackers = Mock(return_value={})
     return coordinator
 
 

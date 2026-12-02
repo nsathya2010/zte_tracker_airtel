@@ -31,7 +31,52 @@
     "step": {
       "init": {
         "title": "ZTE Router Options",
+        "menu_options": {
+          "settings": "Router settings",
+          "devices": "Manage devices"
+        }
+      },
+      "devices": {
+        "title": "Manage devices",
+        "description": "Each device shows name, MAC, IP, connection status and registration status. Select a device to manage it.",
+        "data": {"device": "Device"}
+      },
+      "device": {
+        "title": "Manage device",
+        "description": "MAC: {mac}",
+        "menu_options": {
+          "delete": "Delete",
+          "ignore": "Ignore",
+          "unignore": "Unignore"
+        }
+      },
+      "delete": {
+        "title": "Permanently delete device?",
+        "description": "Delete {mac} from this router integration, including its owned entities and unshared device entry. Its tracking data will be cleared and rediscovery permanently blocked. This cannot be undone here. Use Ignore instead for reversible removal. Other integrations and the router itself are not changed.",
+        "data": {"confirm": "Confirm permanent deletion"}
+      },
+      "ignore": {"title": "Ignore device"},
+      "unignore": {"title": "Unignore device"},
+      "settings": {
+        "title": "ZTE Router Options",
         "description": "Connection, data sources and how quickly device changes are picked up.",
+        "data": {
+          "host": "Router IP Address",
+          "username": "Username",
+          "password": "Password",
+          "query_wan_status": "Query WAN status",
+          "query_router_details": "Query router details",
+          "session_reuse": "Persistent session (reduces auth log noise)",
+          "mesh_topology": "Mesh topology (see all mesh node devices)",
+          "scan_interval": "Poll interval",
+          "join_refresh": "Refresh when a device joins the network",
+          "register_new_devices": "Automatically register newly discovered devices",
+          "device_tracking": "Enable device tracking"
+        },
+        "data_description": {
+          "device_tracking": "Turning this off removes all ZTE client trackers and unshared client device entries, including offline clients, and prevents registration across restarts. Router sensors stay active. Turn it on again to allow rediscovery; individual Ignore/Delete exclusions still apply.",
+          "register_new_devices": "Allows discovery to create client trackers only while Enable device tracking is on. Turning this off alone keeps existing trackers."
+        },
         "sections": {
           "connection": {
             "name": "Router connection",
@@ -77,6 +122,21 @@
           }
         }
       }
+    },
+    "error": {
+      "management_failed": "Could not save device changes. Check the Home Assistant logs and retry.",
+      "device_missing": "This device is no longer available. Select another device.",
+      "confirmation_required": "Confirm permanent deletion to continue.",
+      "cannot_connect": "Failed to connect to the router with the new settings. Please check host, username and password.",
+      "invalid_host": "Invalid host address",
+      "invalid_username": "Invalid username",
+      "invalid_password": "Invalid password",
+      "unknown": "Unexpected error occurred"
+    },
+    "abort": {
+      "not_loaded": "The router integration must be loaded to manage devices.",
+      "no_devices": "No discovered, registered or ignored devices are available.",
+      "device_missing": "This device is no longer available."
     }
   },
   "services": {
@@ -104,7 +164,7 @@
     },
     "remove_tracked_entity": {
       "name": "Remove tracked device",
-      "description": "Remove a tracked device entity by MAC address.",
+      "description": "Permanently remove this MAC from loaded ZTE router entries and prevent rediscovery. Other integrations are preserved.",
       "fields": {
         "mac": {
           "name": "MAC Address",

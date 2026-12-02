@@ -43,6 +43,7 @@ from .const import (
     EVENT_LOS_STATE_CHANGED,
 )
 from .zteclient.zte_client import zteClient
+from .device_management import DeviceManagement, normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -134,6 +135,17 @@ class ZteDataCoordinator(DataUpdateCoordinator):
             update_interval=self._fixed_interval or self._tiers[1],
             config_entry=entry,
         )
+        self.device_management = DeviceManagement(self)
+
+    def forget_device(self, mac: str) -> None:
+        """Drop all cached tracking data for a removed device."""
+        for devices in (
+            self._device_cache,
+            (self.data or {}).get("devices", {}),
+        ):
+            for key in list(devices):
+                if normalize_mac(key) == mac:
+                    devices.pop(key)
 
     def set_scan_interval(self, seconds: int | None) -> None:
         """Use a fixed poll interval in seconds.
@@ -480,10 +492,21 @@ class ZteDataCoordinator(DataUpdateCoordinator):
 
         # Update cache with new data
         current_macs = set()
+        identities = {
+            normalize_mac(mac): mac for mac in self._device_cache
+        }
+        identities.update({
+            mac: entity.unique_id
+            for mac, entity in self.device_management.registered_trackers().items()
+        })
         for device in new_devices:
             mac = device.get("MACAddress")
             if not mac:
                 continue
+            canonical = normalize_mac(mac)
+            if canonical in self.device_management.deleted:
+                continue
+            mac = identities.setdefault(canonical, mac)
 
             current_macs.add(mac)
             device_data = {

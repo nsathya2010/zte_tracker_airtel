@@ -64,6 +64,7 @@ def _coordinator(devices: dict | None = None, router_info: dict | None = None):
         side_effect=lambda: setattr(coordinator, "register_new_devices", False)
     )
     coordinator.paused = False
+    coordinator.device_management = SimpleNamespace(is_blocked=Mock(return_value=False))
     return coordinator
 
 
@@ -511,7 +512,7 @@ async def test_device_tracker_setup_creates_entities_and_assigns_area(
     entity_registry.async_update_entity.assert_called_once_with(
         "device_tracker.phone", area_id="office"
     )
-    assert coordinator.async_add_listener.call_count == 2
+    assert coordinator.async_add_listener.call_count == 1
 
 
 @pytest.mark.asyncio

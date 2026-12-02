@@ -123,7 +123,11 @@ service: zte_tracker.refresh
 
 ### `zte_tracker.remove_tracked_entity`
 
-Removes a tracked device entity by MAC address.
+Permanently removes a device by MAC address from all loaded ZTE router entries
+that know it, and prevents rediscovery. Only entities owned by the affected ZTE
+entry and unshared device entries are removed. This service is intended for
+automations and does not prompt; use **Configure > Manage devices** for a
+confirmation step or reversible **Ignore** instead.
 
 **Service data schema:**
 
@@ -173,6 +177,52 @@ To control whether newly discovered devices are added as `device_tracker` entiti
 
 - Entity: `switch.zte_register_new_devices`
 - State: `on` (new devices will be registered), `off` (only existing tracked devices are updated)
+
+The same persistent setting is available under **Configure > Router settings >
+Automatically register newly discovered devices**. Disabling it keeps existing
+trackers updating, including after a restart. Ignored and deleted MACs are
+always excluded, even when automatic registration is enabled.
+
+### Device management
+
+Under **Configure > Router settings**, **Enable device tracking** is the master
+setting (on by default). Turn it **off** and save to remove all client trackers,
+including offline clients, and their unshared device entries. No client tracker
+will be registered while it is off, even after reloads, restarts or reconnects.
+Router sensors and controls remain active; shared devices and other integrations'
+entities are preserved. Router polling and the management list still show observed
+clients, but do not register them.
+
+Turn **Enable device tracking** back **on** to allow registration again. Also keep
+**Automatically register newly discovered devices** enabled for rediscovery.
+Clients register when observed again; offline clients may need to reconnect.
+This master setting does not add permanent deletion markers or change individual
+Ignore/Delete exclusions. Removed entity customizations are not restored by
+rediscovery.
+
+Open **Settings > Devices & services > ZTE Tracker > Configure > Manage devices**.
+The device selector shows name, MAC address, last known IP, connection status,
+and **Registered / Ignored / Unregistered** status. Registered offline devices
+and saved ignored devices remain selectable.
+
+- **Delete** requires confirmation. It removes this entry's entities, deletes
+  its device entry only when unshared, and clears cached tracking data. A
+  MAC-only deletion marker permanently prevents recreation on later polls,
+  reconnects, reloads and restarts. Deleted devices disappear from this list;
+  use Ignore instead if you may want to restore a device later.
+- **Ignore** removes the same owned registry entries but retains the MAC and
+  last known name/IP in the ignore list. It does not block the device on the
+  router or remove another integration's entities.
+- **Unignore** removes that policy. The device can register on discovery again
+  when automatic registration is enabled; it remains unregistered when disabled.
+
+Policies are scoped to each router config entry and saved using Home Assistant's
+storage API, not YAML. Removing the router integration removes its policies.
+Existing installations need no config-entry version migration: automatic
+registration defaults to enabled (or retains the existing switch setting),
+ignore/deletion lists start empty, and existing tracker unique IDs are preserved.
+MAC comparisons ignore case and common separators to avoid duplicates.
+Deleting an entity does not erase historical Recorder database rows.
 
 ## 🌐 Mesh Topology Support
 

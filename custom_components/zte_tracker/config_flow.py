@@ -11,6 +11,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_MODEL, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
@@ -18,10 +19,12 @@ import voluptuous as vol
 from .const import (
     ADAPTIVE_FAST,
     ADAPTIVE_RELAXED,
+    CONF_DEVICE_TRACKING,
     CONF_JOIN_REFRESH,
     CONF_MESH_TOPOLOGY,
     CONF_QUERY_ROUTER_DETAILS,
     CONF_QUERY_WAN_STATUS,
+    CONF_REGISTER_NEW_DEVICES,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_REUSE,
     DEFAULT_JOIN_REFRESH,
@@ -264,6 +267,115 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        """Choose router settings or device management."""
+        return self.async_show_menu(
+            step_id="init", menu_options=["settings", "devices"]
+        )
+
+    async def async_step_devices(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """List discovered devices, including ignored and offline trackers."""
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        devices = coordinator.device_management.devices()
+        if not devices:
+            return self.async_abort(reason="no_devices")
+        errors = {}
+        if user_input is not None:
+            mac = user_input["device"]
+            if mac in devices:
+                self._selected_mac = mac
+                return await self.async_step_device()
+            errors["base"] = "device_missing"
+        choices = [
+            {
+                "value": mac,
+                "label": (
+                    f"{details.get('name') or 'Unknown'} | {mac} | "
+                    f"{details.get('ip') or '-'} | "
+                    f"{'Connected' if details.get('active') else 'Disconnected'} | "
+                    f"{details['status']}"
+                ),
+            }
+            for mac, details in sorted(devices.items())
+        ]
+        return self.async_show_form(
+            step_id="devices",
+            data_schema=vol.Schema({
+                vol.Required("device"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=choices, mode=selector.SelectSelectorMode.DROPDOWN
+                    )
+                ),
+            }),
+            errors=errors,
+        )
+
+    async def async_step_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Offer actions appropriate to the selected device."""
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        manager = coordinator.device_management
+        if self._selected_mac not in manager.devices():
+            return self.async_abort(reason="device_missing")
+        return self.async_show_menu(
+            step_id="device",
+            menu_options=[
+                "delete",
+                "unignore" if self._selected_mac in manager.ignored else "ignore",
+            ],
+            description_placeholders={"mac": self._selected_mac},
+        )
+
+    async def _async_manage_device(self, action: str) -> FlowResult:
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        try:
+            await coordinator.device_management.async_manage(self._selected_mac, action)
+        except (OSError, HomeAssistantError):
+            _LOGGER.exception("Unable to save ZTE device management changes")
+            return self.async_show_form(
+                step_id=action, data_schema=vol.Schema({}),
+                errors={"base": "management_failed"},
+            )
+        return self.async_create_entry(
+            title="", data=dict(self._config_entry.options)
+        )
+
+    async def async_step_delete(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Require a separate confirmation before permanent deletion."""
+        if user_input is not None and user_input.get("confirm"):
+            return await self._async_manage_device("delete")
+        return self.async_show_form(
+            step_id="delete",
+            data_schema=vol.Schema({vol.Required("confirm", default=False): cv.boolean}),
+            description_placeholders={"mac": self._selected_mac},
+            errors={"base": "confirmation_required"} if user_input is not None else {},
+        )
+
+    async def async_step_ignore(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ignore the selected device until explicitly restored."""
+        return await self._async_manage_device("ignore")
+
+    async def async_step_unignore(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Allow the selected device to be discovered again."""
+        return await self._async_manage_device("unignore")
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
         """Manage the options flow."""
         errors: dict[str, str] = {}
 
@@ -303,6 +415,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         )
         current_join_refresh = self._config_entry.options.get(
             CONF_JOIN_REFRESH, DEFAULT_JOIN_REFRESH
+        )
+        current_register = self._config_entry.options.get(
+            CONF_REGISTER_NEW_DEVICES, True
+        )
+        current_tracking = self._config_entry.options.get(
+            CONF_DEVICE_TRACKING, True
         )
 
         if user_input is not None:
@@ -393,6 +511,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     # Options-only payload (booleans). Credentials live in
                     # entry.data, not options, to keep a single source of truth.
                     options_payload = {
+                        **self._config_entry.options,
                         CONF_QUERY_WAN_STATUS: bool(
                             user_input.get(CONF_QUERY_WAN_STATUS, current_wan)
                         ),
@@ -412,6 +531,22 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                             )
                         ),
                     }
+                    if (
+                        CONF_REGISTER_NEW_DEVICES in self._config_entry.options
+                        or not user_input.get(CONF_REGISTER_NEW_DEVICES, current_register)
+                    ):
+                        options_payload[CONF_REGISTER_NEW_DEVICES] = bool(
+                            user_input.get(CONF_REGISTER_NEW_DEVICES, current_register)
+                        )
+                    if (
+                        CONF_DEVICE_TRACKING in self._config_entry.options
+                        or not user_input.get(CONF_DEVICE_TRACKING, current_tracking)
+                    ):
+                        options_payload[CONF_DEVICE_TRACKING] = bool(
+                            user_input.get(CONF_DEVICE_TRACKING, current_tracking)
+                        )
+                    options_payload.pop(CONF_SCAN_INTERVAL, None)
+                    options_payload.pop(CONF_JOIN_REFRESH, None)
                     # Keep the stored options identical to earlier versions
                     # unless a live-refresh option differs from its default.
                     if new_scan_interval != DEFAULT_SCAN_INTERVAL:
@@ -438,6 +573,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             current_scan_interval = new_scan_interval
             current_join_refresh = bool(
                 user_input.get(CONF_JOIN_REFRESH, current_join_refresh)
+            )
+            current_register = bool(
+                user_input.get(CONF_REGISTER_NEW_DEVICES, current_register)
+            )
+            current_tracking = bool(
+                user_input.get(CONF_DEVICE_TRACKING, current_tracking)
             )
 
         data_schema = vol.Schema(
@@ -468,11 +609,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Required(
                     CONF_JOIN_REFRESH, default=current_join_refresh
                 ): cv.boolean,
+                vol.Required(
+                    CONF_DEVICE_TRACKING, default=current_tracking
+                ): cv.boolean,
+                vol.Required(
+                    CONF_REGISTER_NEW_DEVICES, default=current_register
+                ): cv.boolean,
             }
         )
 
         return self.async_show_form(
-            step_id="init", data_schema=data_schema, errors=errors
+            step_id="settings", data_schema=data_schema, errors=errors
         )
 
 

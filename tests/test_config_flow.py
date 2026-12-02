@@ -24,6 +24,7 @@ from custom_components.zte_tracker.const import (
     CONF_MESH_TOPOLOGY,
     CONF_QUERY_ROUTER_DETAILS,
     CONF_QUERY_WAN_STATUS,
+    CONF_REGISTER_NEW_DEVICES,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_REUSE,
     DEFAULT_QUERY_ROUTER_DETAILS,
@@ -305,10 +306,10 @@ async def test_options_flow_shows_current_values(mock_hass) -> None:
     handler = OptionsFlowHandler(entry)
     handler.hass = mock_hass
 
-    result = await handler.async_step_init()
+    result = await handler.async_step_settings()
 
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "init"
+    assert result["step_id"] == "settings"
     assert result["errors"] == {}
 
 
@@ -324,7 +325,7 @@ async def test_options_flow_updates_booleans_without_revalidating(mock_hass) -> 
     with patch(
         "custom_components.zte_tracker.config_flow.validate_input", AsyncMock()
     ) as validate_input_mock:
-        result = await handler.async_step_init(
+        result = await handler.async_step_settings(
             {
                 CONF_HOST: "192.168.1.1",
                 CONF_USERNAME: "admin",
@@ -354,7 +355,7 @@ async def test_options_flow_saves_preset_interval_and_join_refresh(mock_hass) ->
     handler = OptionsFlowHandler(_options_entry())
     handler.hass = mock_hass
 
-    result = await handler.async_step_init(
+    result = await handler.async_step_settings(
         {
             "connection": {
                 CONF_HOST: "192.168.1.1",
@@ -377,7 +378,7 @@ async def test_options_flow_adaptive_omits_live_refresh_keys(mock_hass) -> None:
     handler = OptionsFlowHandler(entry)
     handler.hass = mock_hass
 
-    result = await handler.async_step_init(
+    result = await handler.async_step_settings(
         {
             CONF_HOST: "192.168.1.1",
             CONF_USERNAME: "admin",
@@ -397,7 +398,7 @@ async def test_options_form_offers_presets_and_keeps_a_custom_value(mock_hass) -
     handler = OptionsFlowHandler(_options_entry(options={CONF_SCAN_INTERVAL: 45}))
     handler.hass = mock_hass
 
-    result = await handler.async_step_init()
+    result = await handler.async_step_settings()
     refresh = result["data_schema"].schema["refresh"].schema.schema
     key = next(k for k in refresh if str(k) == CONF_SCAN_INTERVAL)
 
@@ -421,7 +422,7 @@ async def test_options_flow_updates_credentials_and_schedules_reload(
         "custom_components.zte_tracker.config_flow.validate_input",
         AsyncMock(return_value={"title": "ignored"}),
     ) as validate_input_mock:
-        result = await handler.async_step_init(
+        result = await handler.async_step_settings(
             {
                 CONF_HOST: "router.example.net",
                 CONF_USERNAME: "new-admin",
@@ -474,7 +475,7 @@ async def test_options_flow_reports_connection_errors(mock_hass) -> None:
         "custom_components.zte_tracker.config_flow.validate_input",
         AsyncMock(side_effect=ConnectionError("bad credentials")),
     ):
-        result = await handler.async_step_init(
+        result = await handler.async_step_settings(
             {
                 CONF_HOST: "router.example.net",
                 CONF_USERNAME: "new-admin",
@@ -499,7 +500,7 @@ async def test_options_flow_keeps_submitted_values_on_validation_error(
     handler = OptionsFlowHandler(entry)
     handler.hass = mock_hass
 
-    result = await handler.async_step_init(
+    result = await handler.async_step_settings(
         {
             CONF_HOST: "bad host",
             CONF_USERNAME: "bad user",
@@ -525,7 +526,7 @@ async def test_options_form_is_grouped_in_sections(mock_hass) -> None:
     handler = OptionsFlowHandler(_options_entry())
     handler.hass = mock_hass
 
-    result = await handler.async_step_init()
+    result = await handler.async_step_settings()
     schema = result["data_schema"]
 
     assert [str(key) for key in schema.schema] == [
@@ -536,3 +537,68 @@ async def test_options_form_is_grouped_in_sections(mock_hass) -> None:
     validated = schema({"connection": {}, "data_sources": {}, "refresh": {}})
     assert validated["refresh"][CONF_SCAN_INTERVAL] == "balanced"
     assert validated["refresh"][CONF_JOIN_REFRESH] is False
+
+
+@pytest.mark.asyncio
+async def test_options_menu_and_registration_setting(mock_hass) -> None:
+    """Expose management and retain the existing switch option on any save."""
+    entry = _options_entry(options={CONF_REGISTER_NEW_DEVICES: False})
+    handler = OptionsFlowHandler(entry)
+    handler.hass = mock_hass
+    result = await handler.async_step_init()
+    assert result["menu_options"] == ["settings", "devices"]
+    result = await handler.async_step_settings({})
+    assert result["data"][CONF_REGISTER_NEW_DEVICES] is False
+    result = await handler.async_step_settings({CONF_REGISTER_NEW_DEVICES: True})
+    assert result["data"][CONF_REGISTER_NEW_DEVICES] is True
+
+
+@pytest.mark.asyncio
+async def test_management_flow_details_confirmation_and_actions(mock_hass) -> None:
+    """Show every required field and require confirmation before deleting."""
+    handler = OptionsFlowHandler(_options_entry())
+    handler.hass = mock_hass
+    mac = "aa:bb:cc:dd:ee:ff"
+    manager = SimpleNamespace(
+        devices=Mock(return_value={
+            mac: {"name": "Phone", "ip": "10.0.0.2",
+                  "active": True, "status": "Registered"},
+        }),
+        ignored={},
+        async_manage=AsyncMock(),
+    )
+    mock_hass.data = {DOMAIN: {"entry-1": SimpleNamespace(device_management=manager)}}
+    result = await handler.async_step_devices()
+    field = next(iter(result["data_schema"].schema.values()))
+    assert field.config["options"] == [{
+        "value": mac,
+        "label": f"Phone | {mac} | 10.0.0.2 | Connected | Registered",
+    }]
+    result = await handler.async_step_devices({"device": mac})
+    assert result["menu_options"] == ["delete", "ignore"]
+    result = await handler.async_step_delete()
+    assert result["type"] is FlowResultType.FORM
+    result = await handler.async_step_delete({"confirm": False})
+    assert result["errors"] == {"base": "confirmation_required"}
+    manager.async_manage.assert_not_awaited()
+    result = await handler.async_step_delete({"confirm": True})
+    manager.async_manage.assert_awaited_once_with(mac, "delete")
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == handler._config_entry.options
+    manager.ignored[mac] = {}
+    result = await handler.async_step_device()
+    assert result["menu_options"] == ["delete", "unignore"]
+    await handler.async_step_unignore()
+    manager.async_manage.assert_awaited_with(mac, "unignore")
+
+
+@pytest.mark.asyncio
+async def test_management_flow_reports_persistence_failure(mock_hass) -> None:
+    handler = OptionsFlowHandler(_options_entry())
+    handler.hass = mock_hass
+    handler._selected_mac = "aa:bb:cc:dd:ee:ff"
+    manager = SimpleNamespace(async_manage=AsyncMock(side_effect=OSError("disk full")))
+    mock_hass.data = {DOMAIN: {"entry-1": SimpleNamespace(device_management=manager)}}
+    result = await handler.async_step_ignore()
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "management_failed"}

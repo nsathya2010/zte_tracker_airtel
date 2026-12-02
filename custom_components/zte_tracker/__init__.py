@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import secrets
 import time
 from datetime import datetime
@@ -20,8 +19,8 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
@@ -30,6 +29,7 @@ from .const import (
     CONF_MESH_TOPOLOGY,
     CONF_QUERY_ROUTER_DETAILS,
     CONF_QUERY_WAN_STATUS,
+    CONF_REGISTER_NEW_DEVICES,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_REUSE,
     DEFAULT_JOIN_REFRESH,
@@ -42,6 +42,7 @@ from .const import (
     PLATFORMS,
 )
 from .coordinator import ZteDataCoordinator
+from .device_management import normalize_mac, storage_key
 from .live_refresh import JoinRefresh
 from .support_bundle import BUNDLE_DIRNAME, build_bundle
 from .zteclient.zte_client import zteClient
@@ -107,6 +108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.debug("Error migrating config entry options: %s", ex)
 
     coordinator = ZteDataCoordinator(hass, entry)
+    await coordinator.device_management.async_load()
 
     # Fetch initial data
     await coordinator.async_config_entry_first_refresh()
@@ -135,6 +137,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = hass.data.get(DOMAIN, {}).get(updated_entry.entry_id)
         if not coordinator:
             return
+        coordinator.device_management.async_apply_tracking_setting()
 
         # Resolve values with options overriding data
         query_wan = updated_entry.options.get(
@@ -178,6 +181,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         )
         coordinator._mesh_topology = new_mesh_topology
+        if updated_entry.options.get(CONF_REGISTER_NEW_DEVICES, True):
+            coordinator.enable_register_new_devices()
+        else:
+            coordinator.disable_register_new_devices()
 
         coordinator.set_scan_interval(
             updated_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -249,6 +256,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await _safe_logout()
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove discovery policy when the router config entry is removed."""
+    await Store(hass, 1, storage_key(entry.entry_id)).async_remove()
 
 
 REBOOT_SERVICE_SCHEMA = vol.Schema(
@@ -337,61 +349,15 @@ async def async_remove_tracked_entity(call: ServiceCall):
     hass = call.hass
     mac = call.data.get("mac")
     if not mac:
-        _LOGGER.error("No MAC address provided for removal.")
-        return
-
-    def _normalize_mac(m: str) -> str:
-        """Normalize MAC into upper-case colon-separated format (AA:BB:CC:DD:EE:FF)."""
-        raw = re.sub(r"[^0-9A-Fa-f]", "", m or "")
-        raw = raw.upper()
-        if len(raw) == 12:
-            return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
-        return m.strip().upper()
-
-    canonical_mac = _normalize_mac(mac)
-
-    # Remove entity using entity registry. Be flexible: match by unique_id suffix
-    entity_registry = er.async_get(hass)
+        raise HomeAssistantError("A MAC address is required")
+    canonical_mac = normalize_mac(mac)
     removed = False
-
-    for entity_id, entity in list(entity_registry.entities.items()):
-        if entity.domain != "device_tracker" or entity.platform != DOMAIN:
+    for coordinator in hass.data.get(DOMAIN, {}).values():
+        if not isinstance(coordinator, ZteDataCoordinator):
             continue
-
-        unique = entity.unique_id or ""
-        # Unique id format expected: <entry_id>_<MAC_WITH_UNDERSCORES> or just <MAC>
-        if "_" in unique:
-            mac_part = unique.split("_")[-1].replace("_", ":").upper()
-        else:
-            mac_part = unique
-        if mac_part == canonical_mac:
-            # Found a match; remove it and clean up device if orphaned
-            device_id = getattr(entity, "device_id", None)
-            entity_registry.async_remove(entity_id)
-            _LOGGER.info(
-                "Removed tracked entity for MAC: %s (entity: %s)",
-                canonical_mac,
-                entity_id,
-            )
+        if canonical_mac in coordinator.device_management.devices():
+            await coordinator.device_management.async_manage(canonical_mac, "delete")
             removed = True
-
-            # If the entity belonged to a device, remove the device if it has no more entities
-            if device_id:
-                # Check if any other entities reference this device
-                still_has_entities = any(
-                    e.device_id == device_id for e in entity_registry.entities.values()
-                )
-                if not still_has_entities:
-                    try:
-                        device_registry = dr.async_get(hass)
-                        device_registry.async_remove_device(device_id)
-                        _LOGGER.info(
-                            "Removed device %s for MAC: %s as it had no remaining entities",
-                            device_id,
-                            canonical_mac,
-                        )
-                    except Exception as ex:  # defensive: log but don't fail the service
-                        _LOGGER.debug("Failed removing device %s: %s", device_id, ex)
 
     if not removed:
         _LOGGER.warning("No entity found for MAC: %s", mac)
@@ -403,8 +369,12 @@ async def async_remove_unidentified_entities_service(call: ServiceCall):
     hass = call.hass
     entity_registry = er.async_get(hass)
     removed = 0
-    for entity_id, entity in entity_registry.entities.items():
-        if entity.domain == "device_tracker" and not entity.unique_id:
+    for entity_id, entity in list(entity_registry.entities.items()):
+        if (
+            entity.domain == "device_tracker"
+            and entity.platform == DOMAIN
+            and not entity.unique_id
+        ):
             entity_registry.async_remove(entity_id)
             _LOGGER.info("Removed unidentified device_tracker entity: %s", entity_id)
             removed += 1

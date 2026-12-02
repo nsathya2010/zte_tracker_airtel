@@ -16,6 +16,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, ICONS
 from .coordinator import ZteDataCoordinator
+from .device_management import normalize_mac
 
 # HA deprecated the via_device parameter in favour of via_device_id, and says
 # so at runtime; it stops working in 2027.8. via_device_id does not exist on
@@ -84,13 +85,18 @@ async def async_setup_entry(
 
         # Create/update entities for devices found in the latest scan
         for mac, device_data in devices.items():
+            if coordinator.device_management.is_blocked(mac):
+                continue
             # Only create entities for devices that have been seen as active at least once
             if device_data.get("active") or device_data.get("last_seen"):
                 # Only add entities that have not been created yet
                 found = False
                 for entitykey in haentities:
                     entity = haentities[entitykey]
-                    if getattr(entity, "mac_address", None) == mac:
+                    if (
+                        getattr(entity, "mac_address", None)
+                        and normalize_mac(entity.mac_address) == normalize_mac(mac)
+                    ):
                         # Update entities that have been added to Home Assistant
                         entity._device_data = device_data
                         entity._attr_name = device_data.get("name") or f"Device {mac}"
@@ -99,11 +105,22 @@ async def async_setup_entry(
                         found = True
                         break
                 if not found:
+                    if normalize_mac(mac) in created_entities:
+                        continue
                     # Skip creating new entity if not allowed, unless the entity
                     # already exists in the Home Assistant entity registry.
                     existing_entity_id = entity_registry.async_get_entity_id(
                         "device_tracker", DOMAIN, mac
                     )
+                    existing = (
+                        entity_registry.async_get(existing_entity_id)
+                        if existing_entity_id else None
+                    )
+                    if existing and (
+                        existing.config_entry_id != entry.entry_id
+                        or existing.disabled_by is not None
+                    ):
+                        continue
                     if not allow_new_devices and existing_entity_id is None:
                         # Skip creating new entity when not allowed and no existing registry entry
                         continue
@@ -111,7 +128,10 @@ async def async_setup_entry(
                         coordinator, entry, mac, device_data, router_device.id
                     )
                     entities.append(entity)
-                    created_entities.add(mac)
+                    created_entities.add(normalize_mac(mac))
+                    entity.async_on_remove(
+                        lambda mac=mac: created_entities.discard(normalize_mac(mac))
+                    )
 
         # Recreate entities present in the entity registry for this config entry
         # even if the device is currently absent from the scan (e.g. right after
@@ -138,6 +158,10 @@ async def async_setup_entry(
             # unique_id IS the MAC address for a ScannerEntity - see note above.
             reg_mac = reg_entity.unique_id
             if not reg_mac:
+                continue
+            if coordinator.device_management.is_blocked(reg_mac):
+                continue
+            if normalize_mac(reg_mac) in created_entities:
                 continue
 
             if reg_mac in queued_macs:
@@ -166,7 +190,10 @@ async def async_setup_entry(
             )
             entities.append(entity)
             queued_macs.add(reg_mac)
-            created_entities.add(reg_mac)
+            created_entities.add(normalize_mac(reg_mac))
+            entity.async_on_remove(
+                lambda mac=reg_mac: created_entities.discard(normalize_mac(mac))
+            )
 
         if entities:
             async_add_entities(entities)
@@ -197,7 +224,12 @@ async def async_setup_entry(
     def _mark_undetected_entities():
         entity_registry = er.async_get(hass)
         for entity_id, entity in entity_registry.entities.items():
-            if entity.domain == "device_tracker" and entity.platform == DOMAIN:
+            if (
+                entity.domain == "device_tracker"
+                and entity.platform == DOMAIN
+                and entity.config_entry_id == entry.entry_id
+                and not coordinator.device_management.is_blocked(entity.unique_id)
+            ):
                 # unique_id IS the MAC address for a ScannerEntity - see note
                 # in _async_add_entities above. No entry_id prefix is ever
                 # involved, regardless of what _attr_unique_id was set to.
@@ -220,9 +252,7 @@ async def async_setup_entry(
         _async_add_entities()
         _mark_undetected_entities()
 
-    coordinator.async_add_listener(_scan_listener)
-    # Listen for new devices
-    coordinator.async_add_listener(_async_add_entities)
+    entry.async_on_unload(coordinator.async_add_listener(_scan_listener))
 
 
 class ZteDeviceTrackerEntity(CoordinatorEntity, ScannerEntity):
@@ -354,4 +384,7 @@ class ZteDeviceTrackerEntity(CoordinatorEntity, ScannerEntity):
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
+        if self.coordinator.device_management.is_blocked(self._mac):
+            # A removal may have happened while the platform queued this entity.
+            self.coordinator.device_management.async_cleanup_registry(self._mac)
         _LOGGER.debug("Added device tracker for MAC: %s", self._mac)
